@@ -9,7 +9,8 @@
 #  It will:
 #    1. Prompt for and set git user.email / user.name (global)
 #    2. Generate an ed25519 SSH key if one is missing (no passphrase)
-#    3. Add github.com to known_hosts
+#    3. Add github.com to known_hosts (verified against GitHub's published
+#       ed25519 fingerprint, not blind trust-on-first-use)
 #    4. Print the public key to register as a GitHub deploy key
 #    5. Wait for you to register the key, then verify auth (ssh -T)
 #    6. Clone the repo to /opt/dhamma if it is not already there
@@ -85,12 +86,35 @@ generate_ssh_key() {
 configure_known_hosts() {
   touch "$KNOWN_HOSTS"
   chmod 600 "$KNOWN_HOSTS"
-  if ! ssh-keygen -F github.com -f "$KNOWN_HOSTS" &>/dev/null; then
-    log "Adding github.com to known_hosts"
-    if ! ssh-keyscan -t rsa,ecdsa,ed25519 github.com >>"$KNOWN_HOSTS" 2>/dev/null; then
-      echo "warning: could not reach github.com to fetch host keys; add them manually" >&2
-    fi
+  if ssh-keygen -F github.com -f "$KNOWN_HOSTS" &>/dev/null; then
+    return 0
   fi
+
+  log "Adding github.com to known_hosts"
+  local scanned
+  scanned="$(mktemp)"
+  if ! ssh-keyscan -t rsa,ecdsa,ed25519 github.com >"$scanned" 2>/dev/null \
+    || [[ ! -s "$scanned" ]]; then
+    rm -f "$scanned"
+    echo "warning: could not reach github.com to fetch host keys; add them manually" >&2
+    return 0
+  fi
+
+  # ssh-keyscan trusts whatever answers on port 22, so check the scanned
+  # ed25519 key against GitHub's published fingerprint before trusting it.
+  # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+  if ssh-keygen -lf "$scanned" 2>/dev/null \
+    | grep -Fq "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"; then
+    cat "$scanned" >>"$KNOWN_HOSTS"
+    log "github.com host key verified against the published ed25519 fingerprint"
+  else
+    echo "error: the host key served by github.com does not match its published" >&2
+    echo "ed25519 fingerprint. Refusing to write known_hosts -- check the network" >&2
+    echo "path (proxy, captive portal, interception) before continuing." >&2
+    rm -f "$scanned"
+    exit 1
+  fi
+  rm -f "$scanned"
 }
 
 print_deploy_key() {
@@ -110,11 +134,14 @@ verify_github_auth() {
   # Run ssh with stdin off the terminal (</dev/null) and non-interactive
   # (BatchMode), pin the deploy key, and capture the output so we can show the
   # real error instead of silently swallowing it with `grep -q`.
+  # StrictHostKeyChecking=yes, not accept-new: configure_known_hosts has already
+  # written a fingerprint-verified entry, so there is nothing left to accept on
+  # first use -- a missing entry here means the keyscan failed and should error.
   local out
   while true; do
     out="$(ssh -T \
              -o BatchMode=yes \
-             -o StrictHostKeyChecking=accept-new \
+             -o StrictHostKeyChecking=yes \
              -o IdentitiesOnly=yes \
              -i "$KEY_FILE" \
              git@github.com </dev/null 2>&1 || true)"
@@ -124,7 +151,15 @@ verify_github_auth() {
     fi
     echo "GitHub authentication failed. ssh said:" >&2
     echo "$out" | sed 's/^/    /' >&2
-    echo "Check that the deploy key is registered (with the right key)." >&2
+    # Under StrictHostKeyChecking=yes a missing known_hosts entry fails here
+    # too, and that has nothing to do with the deploy key -- name the real
+    # cause instead of sending the user to the GitHub settings page.
+    if grep -q "Host key verification failed" <<<"$out"; then
+      echo "github.com is not in $KNOWN_HOSTS -- the earlier host-key fetch failed." >&2
+      echo "Fix connectivity to github.com, then re-run this script." >&2
+    else
+      echo "Check that the deploy key is registered (with the right key)." >&2
+    fi
     read -r -p "Press Enter to retry... "
   done
 }
