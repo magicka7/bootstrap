@@ -15,8 +15,13 @@
 #    5. Wait for you to register the key, then verify auth (ssh -T)
 #    6. Clone the repo to /opt/dhamma if it is not already there
 #
-#  Usage:
-#    sudo bash /opt/dhamma/ops/vps-setup/vps-git-setup.sh
+#  Usage (on a fresh host the repo is not cloned yet, so run the copy you
+#  scp'd or curl'd in -- NOT a path inside $REPO_DIR, which this script clones
+#  into and which git refuses to clone into if it already has files):
+#    sudo bash /root/vps-git-setup.sh
+#
+#  Interactive by design (it prompts for the git identity and waits while you
+#  register the deploy key), so run it from a terminal -- not piped from curl.
 # =============================================================================
 
 set -euo pipefail
@@ -34,9 +39,42 @@ REPO_DIR="/opt/dhamma"
 email=""
 name=""
 
+# Every prompt below reads stdin. Reattach it to the terminal when the script
+# itself arrived on stdin (curl | bash), and stop with an explanation when there
+# is no terminal at all -- otherwise the first 'read' hits EOF and 'set -e'
+# aborts the run with no output at all.
+require_terminal() {
+  [[ -t 0 ]] && return 0
+  # '[[ -r /dev/tty ]]' is NOT a usable test here: the device node exists and is
+  # world-readable even in a session with no controlling terminal, where opening
+  # it fails with ENXIO. Probe by actually opening it, inside a subshell -- a
+  # failed redirection on 'exec' is fatal to the shell that runs it, so the
+  # subshell is what absorbs the failure instead of aborting the script with
+  # bash's own terse "/dev/tty: No such device or address".
+  if ( exec 3</dev/tty ) 2>/dev/null; then
+    exec </dev/tty
+    return 0
+  fi
+  echo "This script is interactive: it asks for your git identity and waits for" >&2
+  echo "you to register the deploy key on GitHub. Run it from a terminal:" >&2
+  echo "  sudo bash /root/vps-git-setup.sh" >&2
+  exit 1
+}
+
 require_tools() {
+  # Ubuntu's cloud image ships without git, and this is the first thing that runs
+  # on a brand-new box -- so install it here instead of stopping to tell the
+  # operator to run one apt command and start over.
   if ! command -v git &>/dev/null; then
-    echo "git is not installed. Install it first (apt-get install -y git)." >&2
+    if [[ "${EUID:-0}" -eq 0 ]] && command -v apt-get &>/dev/null; then
+      log "git is not installed; installing it"
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y git || true
+    fi
+  fi
+  if ! command -v git &>/dev/null; then
+    echo "git is not installed and could not be installed automatically." >&2
+    echo "Install it and re-run: sudo apt-get install -y git" >&2
     exit 1
   fi
   if ! command -v ssh-keygen &>/dev/null; then
@@ -93,7 +131,13 @@ configure_known_hosts() {
   log "Adding github.com to known_hosts"
   local scanned
   scanned="$(mktemp)"
-  if ! ssh-keyscan -t rsa,ecdsa,ed25519 github.com >"$scanned" 2>/dev/null \
+  # ed25519 only, deliberately. GitHub's published fingerprint list covers RSA and
+  # ECDSA too, but this script verifies exactly one of them -- so scanning all
+  # three and appending the lot would trust two unverified host keys. An
+  # interceptor could replay GitHub's real (public) ed25519 line to satisfy the
+  # check below while getting its own RSA key written into known_hosts, then force
+  # that algorithm on a later connection. One scanned key, one verified key.
+  if ! ssh-keyscan -t ed25519 github.com >"$scanned" 2>/dev/null \
     || [[ ! -s "$scanned" ]]; then
     rm -f "$scanned"
     echo "warning: could not reach github.com to fetch host keys; add them manually" >&2
@@ -120,8 +164,9 @@ configure_known_hosts() {
 print_deploy_key() {
   cat <<EOF
 
-git is configured. Public deploy key (add to the repo as a deploy key with
-write access -> https://github.com/dhammaorg/calm-deploy/settings/keys):
+git is configured. Public deploy key (add to the repo as a READ-ONLY deploy
+key: leave "Allow write access" unchecked, so a compromised server cannot
+change the repo -> https://github.com/dhammaorg/calm-deploy/settings/keys):
 
 $(cat "${KEY_FILE}.pub")
 
@@ -167,12 +212,20 @@ verify_github_auth() {
 clone_repo() {
   if [[ -e "$REPO_DIR/.git" ]]; then
     log "$REPO_DIR is already a git repo (skipping clone)"
+  elif [[ -d "$REPO_DIR" && -n "$(ls -A "$REPO_DIR" 2>/dev/null)" ]]; then
+    # git clone refuses a non-empty target, and under 'set -e' that would abort
+    # here with git's terse message after all the work above. Say what to do.
+    echo "error: $REPO_DIR exists, has files in it, and is not a git repo." >&2
+    echo "git clone will not write into a non-empty directory. Move it aside:" >&2
+    echo "  mv $REPO_DIR ${REPO_DIR}.bak && sudo bash /root/vps-git-setup.sh" >&2
+    exit 1
   else
     log "Cloning $REPO_URL to $REPO_DIR"
     git clone "$REPO_URL" "$REPO_DIR"
   fi
 }
 
+require_terminal
 require_tools
 configure_git_identity
 generate_ssh_key
